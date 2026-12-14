@@ -1,0 +1,69 @@
+# GPU nodes on AWS EKS, created and removed by Karpenter.
+#
+# When a vLLM pod can't be scheduled (it asks for nvidia.com/gpu: 2 and
+# no node has 2 free), Karpenter launches a g6.12xlarge: 4 NVIDIA L4 GPUs
+# with 24 GB each, so 2 models of 2 GPUs each, plus 4 x 940 GB of local
+# NVMe disk for model weights. When a GPU node has had no pods for
+# 15 minutes, Karpenter removes it, so you don't pay for idle GPUs.
+#
+# Apply once per cluster (Karpenter v1 must already be installed):
+#   kubectl apply -f deploy/cloud/aws/karpenter-gpu.yaml
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: gpu
+spec:
+  template:
+    metadata:
+      labels:
+        modelfleet.io/pool: gpu
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: gpu
+      requirements:
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: [g6.12xlarge, g5.12xlarge] # 4x L4 or 4x A10G, 24 GB each
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: [on-demand] # Spot GPUs can vanish with 2 minutes' notice
+      # Only pods that tolerate this taint (the vLLM pods) land here, so
+      # small pods never keep an expensive GPU node alive.
+      taints:
+        - key: nvidia.com/gpu
+          effect: NoSchedule
+      # Replace nodes after 30 days to pick up OS and driver patches.
+      expireAfter: 720h
+  # Hard cap on spend: at most 8 GPUs (2 nodes) in this pool.
+  limits:
+    nvidia.com/gpu: 8
+  disruption:
+    # Remove a GPU node only once it is empty; never squeeze running
+    # models onto fewer nodes (that would mean minutes of reloading).
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 15m
+---
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: gpu
+spec:
+  # Bottlerocket: Karpenter picks the NVIDIA build (driver and device
+  # plugin included) for GPU instance types.
+  amiSelectorTerms:
+    - alias: bottlerocket@latest
+  # Turn the local NVMe disks into one fast volume for container images
+  # and emptyDir, where the model weights are downloaded.
+  instanceStorePolicy: RAID0
+  role: KarpenterNodeRole-modelfleet # the node IAM role your Karpenter install created
+  subnetSelectorTerms:
+    - tags: {karpenter.sh/discovery: modelfleet}
+  securityGroupSelectorTerms:
+    - tags: {karpenter.sh/discovery: modelfleet}
+  blockDeviceMappings:
+    - deviceName: /dev/xvda # Bottlerocket OS volume
+      ebs: {volumeSize: 4Gi, volumeType: gp3, encrypted: true}
+    - deviceName: /dev/xvdb # Bottlerocket data volume
+      ebs: {volumeSize: 100Gi, volumeType: gp3, encrypted: true}

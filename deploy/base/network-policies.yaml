@@ -1,0 +1,62 @@
+# Who may talk to whom inside the namespace. Your cluster's network
+# plugin must support NetworkPolicy (kind's default one does, and so does
+# the EKS VPC CNI once network policy is turned on).
+
+# Chat port: open to anyone who can reach the Service.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-public
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: gateway}
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{port: 8080}]
+---
+# Admin port: only the rollout worker.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-admin
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: gateway}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: rollout-worker}
+      ports: [{port: 8081}]
+---
+# Model workers (mock or vLLM): only the gateway sends them requests, and
+# only the rollout worker checks their /health before a rollout.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: model-workers
+spec:
+  podSelector:
+    matchLabels: {modelfleet.io/role: model-worker}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: gateway}
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: rollout-worker}
+---
+# Temporal: only the rollout worker (and the UI through kubectl port-forward).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: temporal
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: temporal}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: rollout-worker}
+      ports: [{port: 7233}]

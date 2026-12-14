@@ -1,0 +1,12 @@
+# Parts every environment shares: the gateway, the rollout worker, a
+# Temporal server and the network rules. The model workers come from an
+# overlay: overlays/local (mock workers, no GPU) or overlays/gpu (vLLM).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: modelfleet
+resources:
+  - namespace.yaml
+  - gateway.yaml
+  - rollout-worker.yaml
+  - temporal.yaml
+  - network-policies.yaml

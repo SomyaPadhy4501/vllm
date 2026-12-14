@@ -1,0 +1,8 @@
+{
+  "assistant-default": {
+    "generation": 1,
+    "backends": [
+      {"deployment": "llm-v1", "weight": 100, "workers": ["http://llm-v1"], "model": "qwen3-32b"}
+    ]
+  }
+}

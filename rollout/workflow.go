@@ -23,6 +23,12 @@ const TaskQueue = "modelfleet-rollouts"
 type Deployment struct {
 	ID      string   `json:"id"`
 	Workers []string `json:"workers"`
+	Model   string   `json:"model,omitempty"` // the vLLM --served-model-name; empty for mock workers
+}
+
+// backend is the routing entry that sends weight% of traffic to d.
+func (d Deployment) backend(weight int) routing.Backend {
+	return routing.Backend{Deployment: d.ID, Weight: weight, Workers: d.Workers, Model: d.Model}
 }
 
 // Input describes one rollout.
@@ -33,6 +39,10 @@ type Input struct {
 	Steps        []int      `json:"steps"`          // candidate traffic %, e.g. [5, 25, 50, 100]
 	BakeSeconds  int        `json:"bake_seconds"`   // how long each step runs before we check it
 	MaxErrorRate float64    `json:"max_error_rate"` // e.g. 0.02 = roll back above 2% errors
+	// How long to wait for the candidate to load its model before giving
+	// up (0 = 5 minutes). A vLLM server on a brand-new GPU node can take
+	// 10 minutes or more.
+	ReadyTimeoutSeconds int `json:"ready_timeout_seconds,omitempty"`
 }
 
 // State is what the "status" query returns, and the final result.
@@ -74,10 +84,14 @@ func CanaryRollout(ctx workflow.Context, in Input) (State, error) {
 
 	// 1. Wait until the candidate's workers have loaded the model.
 	// WaitForReady fails while a worker is still starting, and Temporal
-	// keeps retrying it for up to 5 minutes.
+	// keeps retrying it until ReadyTimeoutSeconds have passed.
+	readyTimeout := 5 * time.Minute
+	if in.ReadyTimeoutSeconds > 0 {
+		readyTimeout = time.Duration(in.ReadyTimeoutSeconds) * time.Second
+	}
 	readyCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		StartToCloseTimeout:    10 * time.Second,
-		ScheduleToCloseTimeout: 5 * time.Minute,
+		ScheduleToCloseTimeout: readyTimeout,
 		RetryPolicy:            &temporal.RetryPolicy{MaximumInterval: 5 * time.Second},
 	})
 	if err := workflow.ExecuteActivity(readyCtx, a.WaitForReady, in.Candidate.Workers).Get(ctx, nil); err != nil {
@@ -98,7 +112,7 @@ func CanaryRollout(ctx workflow.Context, in Input) (State, error) {
 	}
 	rollback := func(reason string) (State, error) {
 		state.Stage, state.Reason = "RolledBack", reason
-		return state, publish(routing.Backend{Deployment: in.Stable.ID, Weight: 100, Workers: in.Stable.Workers})
+		return state, publish(in.Stable.backend(100))
 	}
 
 	abort := workflow.GetSignalChannel(ctx, "abort")
@@ -106,10 +120,7 @@ func CanaryRollout(ctx workflow.Context, in Input) (State, error) {
 	// 3. Move traffic one step at a time.
 	for _, percent := range in.Steps {
 		state.Stage = fmt.Sprintf("Canary %d%%", percent)
-		err := publish(
-			routing.Backend{Deployment: in.Stable.ID, Weight: 100 - percent, Workers: in.Stable.Workers},
-			routing.Backend{Deployment: in.Candidate.ID, Weight: percent, Workers: in.Candidate.Workers},
-		)
+		err := publish(in.Stable.backend(100-percent), in.Candidate.backend(percent))
 		if err != nil {
 			return state, err
 		}
@@ -154,5 +165,5 @@ func CanaryRollout(ctx workflow.Context, in Input) (State, error) {
 
 	// 4. Every step passed: the candidate takes all the traffic.
 	state.Stage = "Promoted"
-	return state, publish(routing.Backend{Deployment: in.Candidate.ID, Weight: 100, Workers: in.Candidate.Workers})
+	return state, publish(in.Candidate.backend(100))
 }

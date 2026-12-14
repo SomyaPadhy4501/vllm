@@ -6,6 +6,7 @@ package main
 import (
 	"flag"
 	"log"
+	"os"
 
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
@@ -14,21 +15,29 @@ import (
 )
 
 func main() {
-	gateway := flag.String("gateway", "http://localhost:8080", "gateway URL")
+	gateway := flag.String("gateway", envOr("GATEWAY_ADMIN_URL", "http://localhost:8081"), "gateway admin API URL")
+	temporalAddr := flag.String("temporal", envOr("TEMPORAL_ADDRESS", "localhost:7233"), "Temporal server address")
+	namespace := flag.String("namespace", envOr("TEMPORAL_NAMESPACE", "default"), "Temporal namespace")
 	flag.Parse()
 
-	// Connect to the Temporal server (localhost:7233 by default).
-	c, err := client.Dial(client.Options{})
+	c, err := client.Dial(client.Options{HostPort: *temporalAddr, Namespace: *namespace})
 	if err != nil {
-		log.Fatalf("connect to Temporal: %v", err)
+		log.Fatalf("connect to Temporal at %s: %v", *temporalAddr, err)
 	}
 	defer c.Close()
 
 	w := worker.New(c, rollout.TaskQueue, worker.Options{})
 	w.RegisterWorkflow(rollout.CanaryRollout)
-	w.RegisterActivity(&rollout.Activities{GatewayURL: *gateway})
+	w.RegisterActivity(&rollout.Activities{GatewayURL: *gateway, AdminToken: os.Getenv("ADMIN_TOKEN")})
 
 	if err := w.Run(worker.InterruptCh()); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func envOr(name, fallback string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return fallback
 }

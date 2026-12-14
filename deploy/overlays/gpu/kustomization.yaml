@@ -1,0 +1,30 @@
+# GPU cluster: real vLLM servers, each model split across 2 GPUs with
+# tensor parallelism. Written for AWS EKS with Karpenter (see
+# deploy/cloud/aws/); notes for GKE are in docs/PRODUCTION.md.
+#
+# Before deploying:
+#   1. Upload the models to S3 with scripts/publish-model.sh and put the
+#      URIs it prints into llm-v1.yaml / llm-v2.yaml (MODEL_URI).
+#   2. Create admin-token.env (it is gitignored):
+#        echo "token=$(openssl rand -hex 32)" > deploy/overlays/gpu/admin-token.env
+#   3. Give the model-loader ServiceAccount read access to the bucket
+#      (EKS Pod Identity; see service-account.yaml).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: modelfleet
+resources:
+  - ../../base
+  - service-account.yaml
+  - llm-v1.yaml # the version serving traffic now
+  - llm-v2.yaml # the next version, for a canary rollout (delete once v1 is retired)
+images:
+  # Built and pushed by .github/workflows/ci.yml. Pin a sha-xxxxxxx tag
+  # for anything you care about; "latest" moves on every push.
+  - {name: modelfleet/gateway, newName: ghcr.io/somyapadhy4501/modelfleet-gateway, newTag: latest}
+  - {name: modelfleet/rollout-worker, newName: ghcr.io/somyapadhy4501/modelfleet-rollout-worker, newTag: latest}
+configMapGenerator:
+  - name: routes
+    files: [routes.json]
+secretGenerator:
+  - name: admin-token
+    envs: [admin-token.env]

@@ -1,0 +1,8 @@
+{
+  "assistant-default": {
+    "generation": 1,
+    "backends": [
+      {"deployment": "A", "weight": 100, "workers": ["http://mock-a"]}
+    ]
+  }
+}

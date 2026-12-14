@@ -1,0 +1,28 @@
+# Local cluster (kind), no GPU: three mock model deployments.
+#   A: the stable version.   B: a good new version (slow to start).
+#   C: a bad new version that fails 20% of requests.
+# See scripts/k8s-local.sh to build the images, load them and deploy.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: modelfleet
+resources:
+  - ../../base
+  - mock-workers.yaml
+images:
+  # Built on your machine and loaded into kind (never pulled).
+  - {name: modelfleet/gateway, newTag: dev}
+  - {name: modelfleet/rollout-worker, newTag: dev}
+  - {name: modelfleet/mock-worker, newTag: dev}
+configMapGenerator:
+  - name: routes
+    files: [routes.json]
+secretGenerator:
+  # A fixed token is fine on a laptop. Never use this in a real cluster.
+  - name: admin-token
+    literals: [token=local-dev-token]
+patches:
+  - target: {kind: Deployment}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: IfNotPresent

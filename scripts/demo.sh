@@ -27,7 +27,7 @@ run a1 .demo/mock -port 9001 -deployment A -worker A1 -token-delay 5ms
 run a2 .demo/mock -port 9002 -deployment A -worker A2 -token-delay 5ms
 run b1 .demo/mock -port 9003 -deployment B -worker B1 -token-delay 5ms -startup-delay 8s
 run c1 .demo/mock -port 9004 -deployment C -worker C1 -token-delay 5ms -error-rate 0.2
-run gateway .demo/gateway
+run gateway .demo/gateway   # chat on :8080, admin API (used by the rollout worker) on :8081
 sleep 1
 
 # Steady traffic: 4 loops sending chat requests to the gateway.

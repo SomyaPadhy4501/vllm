@@ -1,0 +1,117 @@
+# llm-v2: the next version, rolled out with a canary (a mixture-of-experts model: faster per token).
+# Qwen/Qwen3-30B-A3B-FP8 in FP8 is about 31 GB of weights: too big for one 24 GB GPU,
+# so vLLM splits every layer across 2 GPUs (tensor parallelism).
+#
+# How the pod starts (docs/PRODUCTION.md has the timings):
+#   1. fetch-model:  copy the weights from S3 to the node's local NVMe disk.
+#   2. verify-model: check every file against SHA256SUMS.
+#   3. vllm:         load the weights onto the 2 GPUs, then answer /health.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-v2
+  labels: {app.kubernetes.io/name: llm-v2, app.kubernetes.io/part-of: modelfleet, modelfleet.io/role: model-worker}
+spec:
+  replicas: 1
+  # Never start a second copy before the old one is gone: that would need
+  # 2 more GPUs. New model versions get a new Deployment instead.
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app.kubernetes.io/name: llm-v2}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: llm-v2, app.kubernetes.io/part-of: modelfleet, modelfleet.io/role: model-worker}
+      annotations:
+        # A GPU pod takes minutes to come back, so Karpenter must not move
+        # it to save money. Node replacement is planned (docs/PRODUCTION.md).
+        karpenter.sh/do-not-disrupt: "true"
+    spec:
+      serviceAccountName: model-loader
+      nodeSelector: {modelfleet.io/pool: gpu}
+      tolerations:
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+      terminationGracePeriodSeconds: 60
+      initContainers:
+        - name: fetch-model
+          image: peakcom/s5cmd:v2.3.0
+          args: [--numworkers, "256", sync, "$(MODEL_URI)/*", /models/]
+          env:
+            # Set this to the URI scripts/publish-model.sh printed.
+            - {name: MODEL_URI, value: "s3://YOUR-MODEL-BUCKET/models/Qwen/Qwen3-30B-A3B-FP8/PINNED-REVISION"}
+            - {name: AWS_REGION, value: us-east-1}
+          resources:
+            requests: {cpu: "4", memory: 2Gi}
+            limits: {memory: 4Gi}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+        - name: verify-model
+          image: busybox:1.37
+          command: [sh, -c, "cd /models && sha256sum -c -s SHA256SUMS && echo weights verified"]
+          resources:
+            requests: {cpu: "1", memory: 256Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:v0.35.0
+          command: [vllm, serve]
+          args:
+            - /models
+            - --served-model-name=qwen3-30b-a3b
+            - --tensor-parallel-size=2
+            - --gpu-memory-utilization=0.90
+            - --max-model-len=16384
+            - --port=8000
+          env:
+            - {name: HF_HUB_OFFLINE, value: "1"} # everything it needs is already on disk
+            - {name: VLLM_NO_USAGE_STATS, value: "1"}
+          ports:
+            - {name: http, containerPort: 8000}
+          # While loading, vLLM refuses connections; /health answers 200
+          # once the model is on the GPUs. Allow up to 20 minutes for that.
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            failureThreshold: 120
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          lifecycle:
+            # Give the Service time to stop sending new requests here
+            # before vLLM starts shutting down.
+            preStop:
+              exec: {command: [sh, -c, "sleep 10"]}
+          resources:
+            requests: {cpu: "10", memory: 80Gi, ephemeral-storage: 80Gi}
+            limits: {nvidia.com/gpu: 2, memory: 80Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: shm, mountPath: /dev/shm}
+      volumes:
+        # On the GPU nodes, emptyDir lives on the local NVMe disks
+        # (instanceStorePolicy: RAID0 in deploy/cloud/aws/karpenter-gpu.yaml).
+        - name: models
+          emptyDir: {sizeLimit: 120Gi}
+        # The 2 GPU processes talk through shared memory (NCCL); the
+        # container default of 64 MB is far too small.
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 16Gi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-v2
+  labels: {app.kubernetes.io/part-of: modelfleet}
+spec:
+  selector: {app.kubernetes.io/name: llm-v2}
+  ports:
+    - {name: http, port: 80, targetPort: http}
